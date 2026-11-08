@@ -6,8 +6,9 @@
  * the file LICENSE, distributed as part of this software.
  */
 
-import { UserSchema } from '@sage3/shared/types';
-import { CollectionWrite, SAGE3Collection, convertProviderToRole, sageRouter } from '@sage3/backend';
+import { UserRole, UserSchema } from '@sage3/shared/types';
+import { SAGE3Collection, sageRouter, instanceRole, sharesRoom } from '@sage3/backend';
+import { deny, refuse } from './access';
 
 import { SAGEBase, SBAuthSchema, SBDocument, createRateLimiter } from '@sage3/sagebase';
 
@@ -22,24 +23,6 @@ import { RoomMembersCollection } from './roommembers';
 // Profile fields a user can change. The email and the role are set by the server from the login.
 // An allow-list: the update turns each key into a path in the document, so only known keys go through.
 const EDITABLE_FIELDS = ['name', 'color', 'profilePicture', 'userType', 'savedBoards', 'recentBoards'];
-
-/**
- * Rules for the generic writes on users (REST and WebSocket).
- * A user can update only their own document, and only its editable fields (others are removed from the body).
- * Documents are created with /create and deleted with /accountDeletion only.
- * @returns an error message, or undefined when the write is allowed
- */
-export function checkUserWrite(write: CollectionWrite, auth: SBAuthSchema): string | undefined {
-  if (write.action === 'create') return 'Use /api/users/create';
-  if (write.action === 'delete') return 'Use /api/users/accountDeletion';
-  if (!auth?.id || write.id !== auth.id) return 'You can only update your own user document';
-  const body = write.body;
-  if (!body || typeof body !== 'object' || Array.isArray(body)) return 'Invalid update';
-  for (const field of Object.keys(body)) {
-    if (!EDITABLE_FIELDS.includes(field)) delete (body as Record<string, unknown>)[field];
-  }
-  return undefined;
-}
 
 type UserStats = {
   userId: string;
@@ -58,6 +41,16 @@ class SAGE3UsersCollection extends SAGE3Collection<UserSchema> {
       userRole: 'user',
     });
 
+    // People see accounts of those they share a room with. Each user changes only their own profile fields.
+    // Documents are created with /create and deleted with /accountDeletion only.
+    this.access = {
+      create: refuse,
+      read: (auth, doc) => sharesRoom(auth, doc._id),
+      update: async (auth, doc, update) => {
+        if (doc._id !== auth.id || Object.keys(update).some((key) => !EDITABLE_FIELDS.includes(key))) deny();
+      },
+      delete: refuse,
+    };
     const router = sageRouter<UserSchema>(this);
 
     // The user's own document, with the id of their login.
@@ -66,11 +59,8 @@ class SAGE3UsersCollection extends SAGE3Collection<UserSchema> {
       let doc = null;
       const auth = user as SBAuthSchema;
       if (auth?.id) {
-        const guestLike = auth.provider === 'guest' || auth.provider === 'spectator';
-        const email = guestLike ? auth.email || auth.displayName || '' : auth.email || '';
-        // The role the server uses for this login (an LDAP group can map to spectator)
-        const userRole = convertProviderToRole(auth) ?? 'user';
-        doc = await this.add({ ...body, email, userRole }, auth.id, auth.id);
+        const userRole = (instanceRole(auth) ?? 'guest') as UserRole;
+        doc = await this.add({ ...body, email: auth.email || '', userRole }, auth.id, auth.id);
       }
       if (doc) res.status(200).send({ success: true, data: [doc] });
       else res.status(500).send({ success: false, message: 'Failed to create user.' });
@@ -205,7 +195,7 @@ class SAGE3UsersCollection extends SAGE3Collection<UserSchema> {
         const roomsTransfer = await RoomsCollection.transferUsersRooms(userIdToDelete, adminId);
         // For each room, join the room as a member
         roomsTransfer.forEach((roomId) => {
-          RoomMembersCollection.addMember(roomId, adminId);
+          RoomMembersCollection.addMember(roomId, adminId, []);
         });
 
         // Transfer Boards
@@ -291,11 +281,6 @@ class SAGE3UsersCollection extends SAGE3Collection<UserSchema> {
     });
 
     this.httpRouter = router;
-  }
-
-  // Rules for the generic REST and WebSocket writes
-  public override checkWrite(write: CollectionWrite, auth: SBAuthSchema): string | undefined {
-    return checkUserWrite(write, auth);
   }
 
   private userDeleteLog(message: string, email: string) {

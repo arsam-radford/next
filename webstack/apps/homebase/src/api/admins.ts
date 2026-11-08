@@ -7,11 +7,8 @@
  */
 
 import { SAGEBase, SBAuthSchema } from '@sage3/sagebase';
+import { instanceRole } from '@sage3/backend';
 import { config } from '../config';
-
-// Logins whose email comes from the identity provider. Guest, spectator and
-// JWT service logins never count as admins.
-const PROVIDERS_WITH_EMAIL = ['google', 'apple', 'cilogon', 'keycloak', 'ldap'];
 
 /**
  * Is this login one of the server admins (`auth.admins` in the configuration)?
@@ -19,8 +16,7 @@ const PROVIDERS_WITH_EMAIL = ['google', 'apple', 'cilogon', 'keycloak', 'ldap'];
  * never the email of the user's profile document, which the user can edit.
  */
 export function isAdmin(auth: SBAuthSchema | undefined): boolean {
-  if (!auth?.email || !PROVIDERS_WITH_EMAIL.includes(auth.provider)) return false;
-  return (config.auth.admins || []).includes(auth.email);
+  return !!auth && instanceRole(auth) === 'admin';
 }
 
 /**

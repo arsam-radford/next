@@ -7,7 +7,7 @@
  */
 
 /**
- * The generic WebSocket routes ask the collection's checkWrite before every write,
+ * The generic WebSocket routes ask the collection's access rules before every write,
  * with the document id the route is about to use (not another part of the route).
  */
 
@@ -17,7 +17,7 @@ import { SBAuthSchema } from '@sage3/sagebase';
 import { APIClientWSMessage } from '@sage3/shared/types';
 
 import { SubscriptionCache } from '../utils/subscription-cache';
-import { CollectionWrite, SAGE3Collection } from './SAGECollection';
+import { AccessError, SAGE3Collection } from './SAGECollection';
 import { sageWSRouter } from './SAGEWSRouter';
 
 type Doc = { name: string };
@@ -28,10 +28,20 @@ class OwnDocOnly extends SAGE3Collection<Doc> {
   public written: string[] = [];
   constructor() {
     super('USERS', { name: '' });
+    const refuse = async (): Promise<never> => {
+      throw new AccessError('Not allowed');
+    };
+    this.access = {
+      create: refuse,
+      read: async () => true,
+      update: async (auth, doc) => {
+        if (doc._id !== auth.id) throw new AccessError('Not your document');
+      },
+      delete: refuse,
+    };
   }
-  public override checkWrite(write: CollectionWrite, auth: SBAuthSchema): string | undefined {
-    if (write.action !== 'update') return 'Not allowed';
-    return write.id === auth.id ? undefined : 'Not your document';
+  public override async get(id: string): Promise<any> {
+    return { _id: id, data: { name: '' } };
   }
   public override async add(): Promise<any> {
     this.written.push('add');
@@ -70,7 +80,7 @@ async function send(method: string, route: string, body?: unknown) {
   return { written: collection.written, reply: replies[0] };
 }
 
-describe('sageWSRouter — collection write check', () => {
+describe('sageWSRouter — collection access rules', () => {
   it('allows an update of the own document', async () => {
     const { written, reply } = await send('PUT', '/api/users/me', { name: 'x' });
     expect(written).toEqual(['update me']);
